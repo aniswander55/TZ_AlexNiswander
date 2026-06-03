@@ -39,8 +39,15 @@ if (-not $status) {
 
 Invoke-Git branch -M main
 
-& $git remote get-url origin 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
+$hasOrigin = $false
+try {
+    & $git remote get-url origin 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) { $hasOrigin = $true }
+} catch {
+    $hasOrigin = $false
+}
+
+if (-not $hasOrigin) {
     Invoke-Git remote add origin https://github.com/aniswander55/TZ_AlexNiswander.git
 } else {
     Invoke-Git remote set-url origin https://github.com/aniswander55/TZ_AlexNiswander.git
@@ -48,9 +55,16 @@ if ($LASTEXITCODE -ne 0) {
 
 Write-Host ""
 Write-Host "Pushing to GitHub..." -ForegroundColor Cyan
-Write-Host "If prompted, sign in with your GitHub account or paste a personal access token." -ForegroundColor Yellow
+Write-Host "A sign-in window or username/password prompt should appear." -ForegroundColor Yellow
+Write-Host "If push hangs with no prompt, install full Git for Windows (includes login helper):" -ForegroundColor Yellow
+Write-Host "  https://git-scm.com/download/win" -ForegroundColor Yellow
+Write-Host ""
+Write-Host "Or create a Personal Access Token at:" -ForegroundColor Yellow
+Write-Host "  https://github.com/settings/tokens" -ForegroundColor Yellow
+Write-Host "Use your GitHub username and paste the token as the password." -ForegroundColor Yellow
 Write-Host ""
 
+$env:GIT_TERMINAL_PROMPT = "1"
 Invoke-Git push -u origin main
 
 $repoUrl = "https://github.com/aniswander55/TZ_AlexNiswander"
