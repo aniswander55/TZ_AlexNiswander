@@ -50,6 +50,10 @@ body {
 	margin-top: 2px;
 }
 
+.live-status--offline {
+	color: #ffb4a2;
+}
+
 .app-body {
 	display: flex;
 	flex: 1;

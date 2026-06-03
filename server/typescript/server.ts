@@ -6,6 +6,9 @@ import cors from "cors";
 import express, { type Request, type Response } from "express";
 
 export const PORT = 3001;
+export const BID_EXTENSION_WINDOW_MS = 30_000;
+export const BID_EXTENSION_MS = 30_000;
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = join(__dirname, "data");
 const BIDS_FILE = join(DATA_DIR, "bids.json");
@@ -54,6 +57,15 @@ interface PaginatedListingsResponse {
 
 type SseClient = Response;
 
+class HttpError extends Error {
+	constructor(
+		public status: number,
+		message: string,
+	) {
+		super(message);
+	}
+}
+
 const listings: Listing[] = JSON.parse(
 	readFileSync(join(DATA_DIR, "listings.json"), "utf-8"),
 );
@@ -72,6 +84,7 @@ function saveBids(nextBids: Bid[]): void {
 
 let bids: Bid[] = loadBids();
 const sseClients = new Set<SseClient>();
+const listingLockTails = new Map<string, Promise<void>>();
 
 function broadcast(event: string, data: unknown): void {
 	const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -82,6 +95,46 @@ function broadcast(event: string, data: unknown): void {
 
 function broadcastListingUpdate(listing: Listing): void {
 	broadcast("listing-updated", listing);
+}
+
+function broadcastListingCreated(listing: Listing): void {
+	broadcast("listing-created", listing);
+}
+
+export function withListingLock<T>(
+	listingId: string,
+	work: () => T | Promise<T>,
+): Promise<T> {
+	const previous = listingLockTails.get(listingId) ?? Promise.resolve();
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	listingLockTails.set(
+		listingId,
+		previous.then(() => gate),
+	);
+
+	return previous.then(async () => {
+		try {
+			return await work();
+		} finally {
+			release();
+			if (listingLockTails.get(listingId) === gate) {
+				listingLockTails.delete(listingId);
+			}
+		}
+	});
+}
+
+export function maybeExtendAuctionOnBid(listing: Listing, now = Date.now()): boolean {
+	const endsAtMs = new Date(listing.endsAt).getTime();
+	const timeRemaining = endsAtMs - now;
+	if (timeRemaining <= 0 || timeRemaining > BID_EXTENSION_WINDOW_MS) {
+		return false;
+	}
+	listing.endsAt = new Date(endsAtMs + BID_EXTENSION_MS).toISOString();
+	return true;
 }
 
 export function expireDueAuctions(): void {
@@ -194,6 +247,52 @@ export function getBidHistory(listingId: string): Bid[] {
 		);
 }
 
+export function placeBidOnListing(listingId: string, bid: BidRequest): Listing {
+	const listing = listings.find((l) => l.id === listingId);
+	if (!listing) {
+		throw new HttpError(404, "Listing not found");
+	}
+
+	if (listing.status !== "active") {
+		throw new HttpError(400, "This listing is not currently active");
+	}
+
+	const now = Date.now();
+	if (new Date(listing.endsAt).getTime() <= now) {
+		listing.status = "closed";
+		broadcastListingUpdate(listing);
+		throw new HttpError(400, "This auction has ended");
+	}
+
+	if (!bid.bidder || typeof bid.bidder !== "string" || bid.bidder.trim() === "") {
+		throw new HttpError(400, "Bidder name is required");
+	}
+
+	if (
+		typeof bid.amount !== "number" ||
+		Number.isNaN(bid.amount) ||
+		bid.amount <= 0
+	) {
+		throw new HttpError(400, "Bid amount must be a positive number");
+	}
+
+	if (bid.amount <= listing.currentBid) {
+		throw new HttpError(
+			400,
+			`Bid must be greater than the current bid of $${listing.currentBid.toLocaleString()}`,
+		);
+	}
+
+	maybeExtendAuctionOnBid(listing, now);
+
+	listing.currentBid = bid.amount;
+	listing.currentBidder = bid.bidder.trim();
+	recordBid(listing.id, listing.currentBidder, bid.amount);
+	broadcastListingUpdate(listing);
+
+	return listing;
+}
+
 export const app = express();
 
 app.use(cors({ origin: "http://localhost:5173" }));
@@ -241,7 +340,7 @@ app.post("/api/listings", (req: Request, res: Response) => {
 	};
 
 	listings.push(listing);
-	broadcastListingUpdate(listing);
+	broadcastListingCreated(listing);
 	return res.status(201).json(listing);
 });
 
@@ -261,56 +360,18 @@ app.get("/api/listings/:id/bids", (req: Request, res: Response) => {
 	return res.json(getBidHistory(req.params.id));
 });
 
-app.post("/api/listings/:id/bids", (req: Request, res: Response) => {
-	const listing = listings.find((l) => l.id === req.params.id);
-	if (!listing) {
-		return res.status(404).json({ error: "Listing not found" });
+app.post("/api/listings/:id/bids", async (req: Request, res: Response) => {
+	try {
+		const listing = await withListingLock(req.params.id, () =>
+			placeBidOnListing(req.params.id, req.body as BidRequest),
+		);
+		return res.status(201).json(listing);
+	} catch (err) {
+		if (err instanceof HttpError) {
+			return res.status(err.status).json({ error: err.message });
+		}
+		return res.status(500).json({ error: "Internal server error" });
 	}
-
-	if (listing.status !== "active") {
-		return res
-			.status(400)
-			.json({ error: "This listing is not currently active" });
-	}
-
-	if (new Date(listing.endsAt).getTime() <= Date.now()) {
-		listing.status = "closed";
-		broadcastListingUpdate(listing);
-		return res.status(400).json({ error: "This auction has ended" });
-	}
-
-	const bid = req.body as BidRequest;
-
-	if (
-		!bid.bidder ||
-		typeof bid.bidder !== "string" ||
-		bid.bidder.trim() === ""
-	) {
-		return res.status(400).json({ error: "Bidder name is required" });
-	}
-
-	if (
-		typeof bid.amount !== "number" ||
-		Number.isNaN(bid.amount) ||
-		bid.amount <= 0
-	) {
-		return res
-			.status(400)
-			.json({ error: "Bid amount must be a positive number" });
-	}
-
-	if (bid.amount <= listing.currentBid) {
-		return res.status(400).json({
-			error: `Bid must be greater than the current bid of $${listing.currentBid.toLocaleString()}`,
-		});
-	}
-
-	listing.currentBid = bid.amount;
-	listing.currentBidder = bid.bidder.trim();
-	recordBid(listing.id, listing.currentBidder, bid.amount);
-	broadcastListingUpdate(listing);
-
-	return res.status(201).json(listing);
 });
 
-export { listings, bids };
+export { listings, bids, HttpError };

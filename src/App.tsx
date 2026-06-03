@@ -5,6 +5,7 @@ import ListingCard from "./components/ListingCard";
 import ListingDetail from "./components/ListingDetail";
 import ListingFiltersBar from "./components/ListingFiltersBar";
 import type { Listing, ListingFilters } from "./types";
+import { listingMatchesFilters } from "./utils/listingFilters";
 
 const DEFAULT_FILTERS: ListingFilters = {
 	page: 1,
@@ -21,40 +22,85 @@ export default function App() {
 	const [totalPages, setTotalPages] = useState(1);
 	const [totalResults, setTotalResults] = useState(0);
 	const [bidHistoryRefreshKey, setBidHistoryRefreshKey] = useState(0);
+	const [liveConnected, setLiveConnected] = useState(true);
 	const selectedIdRef = useRef<string | null>(null);
+	const filtersRef = useRef(filters);
 	selectedIdRef.current = selectedId;
+	filtersRef.current = filters;
 
-	const loadListings = useCallback(async (activeFilters: ListingFilters) => {
-		setLoading(true);
-		setError(null);
-		try {
-			const result = await getListings(activeFilters);
+	const applyListingsResult = useCallback(
+		(result: Awaited<ReturnType<typeof getListings>>) => {
 			setListings(result.data);
 			setTotalPages(result.totalPages);
 			setTotalResults(result.totalResults);
-		} catch (err) {
-			setError(err instanceof Error ? err.message : "Failed to load listings");
-		} finally {
-			setLoading(false);
-		}
-	}, []);
+		},
+		[],
+	);
+
+	const loadListings = useCallback(
+		async (activeFilters: ListingFilters) => {
+			setLoading(true);
+			setError(null);
+			try {
+				const result = await getListings(activeFilters);
+				applyListingsResult(result);
+			} catch (err) {
+				setError(
+					err instanceof Error ? err.message : "Failed to load listings",
+				);
+			} finally {
+				setLoading(false);
+			}
+		},
+		[applyListingsResult],
+	);
+
+	const loadListingsSilent = useCallback(
+		async (activeFilters: ListingFilters) => {
+			try {
+				const result = await getListings(activeFilters);
+				applyListingsResult(result);
+			} catch {
+				// keep current view on background refresh failure
+			}
+		},
+		[applyListingsResult],
+	);
 
 	useEffect(() => {
 		loadListings(filters);
 	}, [filters, loadListings]);
 
 	useEffect(() => {
-		return subscribeToAuctionEvents((updated) => {
-			setListings((prev) => {
-				const exists = prev.some((l) => l.id === updated.id);
-				if (!exists) return prev;
-				return prev.map((l) => (l.id === updated.id ? updated : l));
-			});
-			if (selectedIdRef.current === updated.id) {
-				setBidHistoryRefreshKey((k) => k + 1);
-			}
+		return subscribeToAuctionEvents({
+			onConnectionChange: setLiveConnected,
+			onListingCreated: () => {
+				loadListingsSilent(filtersRef.current);
+			},
+			onListingUpdated: (updated) => {
+				const activeFilters = filtersRef.current;
+
+				setListings((prev) => {
+					const exists = prev.some((l) => l.id === updated.id);
+					if (exists) {
+						if (!listingMatchesFilters(updated, activeFilters)) {
+							loadListingsSilent(activeFilters);
+							return prev;
+						}
+						return prev.map((l) => (l.id === updated.id ? updated : l));
+					}
+					if (listingMatchesFilters(updated, activeFilters)) {
+						loadListingsSilent(activeFilters);
+					}
+					return prev;
+				});
+
+				if (selectedIdRef.current === updated.id) {
+					setBidHistoryRefreshKey((k) => k + 1);
+				}
+			},
 		});
-	}, []);
+	}, [loadListingsSilent]);
 
 	const selectedListing = listings.find((l) => l.id === selectedId) ?? null;
 
@@ -77,7 +123,15 @@ export default function App() {
 		<div className="app">
 			<header className="app-header">
 				<h1>Farm Equipment Auctions</h1>
-				<p className="app-header__subtitle">Live bidding marketplace</p>
+				<p className="app-header__subtitle">
+					Live bidding marketplace
+					{!liveConnected && (
+						<span className="live-status live-status--offline">
+							{" "}
+							· Reconnecting…
+						</span>
+					)}
+				</p>
 			</header>
 			<div className="app-body">
 				<aside className="panel panel--left">

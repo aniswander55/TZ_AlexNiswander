@@ -63,19 +63,68 @@ export async function placeBid(
 	return res.json();
 }
 
-export function subscribeToAuctionEvents(
-	onListingUpdated: (listing: Listing) => void,
-): () => void {
-	const source = new EventSource("/api/events");
+export interface AuctionEventHandlers {
+	onListingUpdated: (listing: Listing) => void;
+	onListingCreated: (listing: Listing) => void;
+	onConnectionChange?: (connected: boolean) => void;
+}
 
-	source.addEventListener("listing-updated", (event) => {
-		try {
-			const listing = JSON.parse(event.data) as Listing;
-			onListingUpdated(listing);
-		} catch {
-			// ignore malformed events
-		}
-	});
+const MAX_RECONNECT_DELAY_MS = 30_000;
 
-	return () => source.close();
+export function subscribeToAuctionEvents(handlers: AuctionEventHandlers): () => void {
+	let source: EventSource | null = null;
+	let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	let reconnectAttempt = 0;
+	let stopped = false;
+
+	const connect = () => {
+		if (stopped) return;
+
+		source = new EventSource("/api/events");
+
+		source.addEventListener("open", () => {
+			reconnectAttempt = 0;
+			handlers.onConnectionChange?.(true);
+		});
+
+		source.addEventListener("listing-updated", (event) => {
+			try {
+				handlers.onListingUpdated(JSON.parse(event.data) as Listing);
+			} catch {
+				// ignore malformed events
+			}
+		});
+
+		source.addEventListener("listing-created", (event) => {
+			try {
+				handlers.onListingCreated(JSON.parse(event.data) as Listing);
+			} catch {
+				// ignore malformed events
+			}
+		});
+
+		source.onerror = () => {
+			handlers.onConnectionChange?.(false);
+			source?.close();
+			source = null;
+
+			if (stopped) return;
+
+			const delay = Math.min(
+				1000 * 2 ** reconnectAttempt,
+				MAX_RECONNECT_DELAY_MS,
+			);
+			reconnectAttempt += 1;
+			reconnectTimer = setTimeout(connect, delay);
+		};
+	};
+
+	connect();
+
+	return () => {
+		stopped = true;
+		if (reconnectTimer) clearTimeout(reconnectTimer);
+		source?.close();
+		handlers.onConnectionChange?.(false);
+	};
 }
